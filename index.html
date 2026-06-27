@@ -1,0 +1,461 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Conway Webcam</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #000; }
+  canvas { display: block; width: 100%; height: 100%; }
+
+  #ui {
+    position: fixed; top: 16px; right: 16px;
+    background: rgba(0,0,0,0.6);
+    backdrop-filter: blur(8px);
+    border: 1px solid rgba(255,255,255,0.15);
+    border-radius: 12px;
+    padding: 14px 18px;
+    color: #fff;
+    font: 13px/1.6 system-ui, sans-serif;
+    min-width: 220px;
+    user-select: none;
+    z-index: 10;
+  }
+  #ui h2 {
+    font-size: 14px; font-weight: 600; margin-bottom: 10px;
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .row { display: flex; align-items: center; gap: 8px; margin-bottom: 7px; }
+  .row label { flex: 0 0 105px; opacity: .8; font-size: 12px; }
+  .row input[type=range] { flex: 1; accent-color: #7df; cursor: pointer; }
+  .row .val { flex: 0 0 30px; text-align: right; opacity: .55; font-size: 11px; }
+  .row select {
+    flex: 1; background: rgba(255,255,255,0.1); border: 1px solid rgba(255,255,255,0.2);
+    border-radius: 5px; color: #fff; padding: 2px 6px; font-size: 12px; cursor: pointer;
+  }
+  #chevron {
+    background: none; border: none; color: rgba(255,255,255,0.6);
+    font-size: 14px; cursor: pointer; padding: 0;
+    transition: transform 0.2s;
+  }
+  #chevron.collapsed { transform: rotate(-90deg); }
+
+  #status {
+    position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%);
+    color: rgba(255,255,255,.65); font: 13px system-ui; pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<div id="ui">
+  <h2>Conway Webcam <button id="chevron">&#8964;</button></h2>
+  <div id="body">
+    <div class="row">
+      <label>Edge threshold</label>
+      <input type="range" id="sThresh" min="0.03" max="0.5" step="0.01" value="0.15">
+      <span class="val" id="vThresh">0.15</span>
+    </div>
+    <div class="row">
+      <label>Steps / frame</label>
+      <input type="range" id="sSpeed" min="1" max="10" step="1" value="1">
+      <span class="val" id="vSpeed">1</span>
+    </div>
+    <div class="row">
+      <button id="btnRestart" style="width:100%;padding:5px 0;background:rgba(255,255,255,0.1);border:1px solid rgba(255,255,255,0.2);border-radius:6px;color:#fff;font-size:12px;cursor:pointer;margin-bottom:2px;">↺ Restart</button>
+    </div>
+    <div class="row">
+      <label>Color</label>
+      <select id="sColor">
+        <option value="webcam">Webcam</option>
+        <option value="green" selected>Classic green</option>
+        <option value="white">White</option>
+        <option value="fire">Fire</option>
+      </select>
+    </div>
+  </div>
+</div>
+
+<div id="status">Waiting for webcam…</div>
+
+<script>
+// ── Shaders ──────────────────────────────────────────────────────────────────
+
+const VERT = `
+attribute vec2 a_pos;
+varying vec2 v_uv;
+void main() {
+  v_uv = a_pos * 0.5 + 0.5;
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+}`;
+
+// Sobel edge detection on the webcam feed mapped to sim coordinates.
+// Outputs R=1 where an edge is detected, R=0 otherwise.
+const EDGE_FRAG = `
+precision mediump float;
+uniform sampler2D u_cam;
+uniform vec2 u_simSize;
+uniform vec2 u_camSize;
+uniform float u_threshold;
+varying vec2 v_uv;
+
+// Map sim UV -> cam texture UV (cover-fit + mirror + Y-flip)
+vec2 toCam(vec2 uv) {
+  float simAR = u_simSize.x / u_simSize.y;
+  float camAR = u_camSize.x  / u_camSize.y;
+  vec2 c = uv;
+  if (simAR > camAR) {
+    float s = simAR / camAR;
+    c.y = (c.y - 0.5) * s + 0.5;
+  } else {
+    float s = camAR / simAR;
+    c.x = (c.x - 0.5) * s + 0.5;
+  }
+  c.x = 1.0 - c.x; // selfie mirror
+  c.y = 1.0 - c.y; // WebGL Y-flip
+  return c;
+}
+
+float luma(vec2 uv) {
+  vec2 c = clamp(toCam(uv), 0.0, 1.0);
+  vec3 col = texture2D(u_cam, c).rgb;
+  return dot(col, vec3(0.299, 0.587, 0.114));
+}
+
+void main() {
+  vec2 px = 1.0 / u_simSize;
+  float tl = luma(v_uv + vec2(-px.x, -px.y));
+  float tc = luma(v_uv + vec2( 0.0,  -px.y));
+  float tr = luma(v_uv + vec2( px.x, -px.y));
+  float ml = luma(v_uv + vec2(-px.x,  0.0));
+  float mr = luma(v_uv + vec2( px.x,  0.0));
+  float bl = luma(v_uv + vec2(-px.x,  px.y));
+  float bc = luma(v_uv + vec2( 0.0,   px.y));
+  float br = luma(v_uv + vec2( px.x,  px.y));
+
+  float gx = -tl - 2.0*ml - bl + tr + 2.0*mr + br;
+  float gy = -tl - 2.0*tc - tr + bl + 2.0*bc + br;
+  float mag = sqrt(gx*gx + gy*gy);
+  gl_FragColor = vec4(step(u_threshold, mag), 0.0, 0.0, 1.0);
+}`;
+
+// Conway's Game of Life (B3/S23), toroidal wrap.
+// Every frame we OR the state with the live edge mask so edge pixels stay alive.
+const CONWAY_FRAG = `
+precision mediump float;
+uniform sampler2D u_state;
+uniform sampler2D u_edge;
+uniform vec2 u_simSize;
+varying vec2 v_uv;
+
+float cell(vec2 off) {
+  return step(0.5, texture2D(u_state, fract(v_uv + off / u_simSize)).r);
+}
+
+void main() {
+  float s = cell(vec2(0.0));
+  float n = cell(vec2(-1.0,  0.0)) + cell(vec2( 1.0,  0.0))
+          + cell(vec2( 0.0, -1.0)) + cell(vec2( 0.0,  1.0))
+          + cell(vec2(-1.0, -1.0)) + cell(vec2( 1.0, -1.0))
+          + cell(vec2(-1.0,  1.0)) + cell(vec2( 1.0,  1.0));
+
+  // B3/S23
+  float alive = 0.0;
+  if (s > 0.5) {
+    alive = (n > 1.5 && n < 3.5) ? 1.0 : 0.0;
+  } else {
+    alive = (n > 2.5 && n < 3.5) ? 1.0 : 0.0;
+  }
+
+  // Inject: force edge pixels alive every frame
+  float edge = step(0.5, texture2D(u_edge, v_uv).r);
+  alive = max(alive, edge);
+
+  gl_FragColor = vec4(alive, 0.0, 0.0, 1.0);
+}`;
+
+// Render the GoL state with a chosen color palette.
+// u_colorMode: 0=webcam, 1=green, 2=white, 3=fire
+const DISPLAY_FRAG = `
+precision mediump float;
+uniform sampler2D u_state;
+uniform sampler2D u_cam;
+uniform vec2 u_simSize;
+uniform vec2 u_camSize;
+uniform int u_colorMode;
+varying vec2 v_uv;
+
+vec2 toCam(vec2 uv) {
+  float simAR = u_simSize.x / u_simSize.y;
+  float camAR = u_camSize.x  / u_camSize.y;
+  vec2 c = uv;
+  if (simAR > camAR) {
+    float s = simAR / camAR;
+    c.y = (c.y - 0.5) * s + 0.5;
+  } else {
+    float s = camAR / simAR;
+    c.x = (c.x - 0.5) * s + 0.5;
+  }
+  c.x = 1.0 - c.x;
+  c.y = 1.0 - c.y;
+  return c;
+}
+
+// Simple fire gradient: dark red -> orange -> yellow -> white
+vec3 fireColor(float t) {
+  t = clamp(t, 0.0, 1.0);
+  vec3 a = vec3(0.1, 0.0, 0.0);
+  vec3 b = vec3(1.0, 0.2, 0.0);
+  vec3 c2 = vec3(1.0, 0.8, 0.1);
+  vec3 d = vec3(1.0, 1.0, 0.9);
+  if (t < 0.33) return mix(a, b, t / 0.33);
+  if (t < 0.66) return mix(b, c2, (t-0.33)/0.33);
+  return mix(c2, d, (t-0.66)/0.34);
+}
+
+void main() {
+  float alive = step(0.5, texture2D(u_state, v_uv).r);
+  if (alive < 0.5) { gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0); return; }
+
+  vec3 color;
+  if (u_colorMode == 0) {
+    // Webcam color at this pixel
+    vec2 cuv = toCam(v_uv);
+    if (cuv.x >= 0.0 && cuv.x <= 1.0 && cuv.y >= 0.0 && cuv.y <= 1.0) {
+      color = texture2D(u_cam, cuv).rgb;
+      color = clamp(color * 1.4 + 0.05, 0.0, 1.0);
+    } else {
+      color = vec3(0.1, 0.85, 0.55);
+    }
+  } else if (u_colorMode == 1) {
+    color = vec3(0.05, 1.0, 0.35);
+  } else if (u_colorMode == 2) {
+    color = vec3(1.0);
+  } else {
+    // Fire: base hue on position so cells shimmer
+    float t = fract(v_uv.x * 3.7 + v_uv.y * 2.3);
+    color = fireColor(0.4 + t * 0.6);
+  }
+
+  gl_FragColor = vec4(color, 1.0);
+}`;
+
+// ── WebGL bootstrap ───────────────────────────────────────────────────────────
+
+const canvas = document.getElementById('c');
+const gl = canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
+if (!gl) { document.getElementById('status').textContent = 'WebGL not supported'; throw 0; }
+
+function compile(src, type) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+function prog(vs, fs) {
+  const p = gl.createProgram();
+  gl.attachShader(p, compile(vs, gl.VERTEX_SHADER));
+  gl.attachShader(p, compile(fs, gl.FRAGMENT_SHADER));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  return p;
+}
+
+const edgeProg    = prog(VERT, EDGE_FRAG);
+const conwayProg  = prog(VERT, CONWAY_FRAG);
+const displayProg = prog(VERT, DISPLAY_FRAG);
+
+const quadBuf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+
+function makeTex(linear) {
+  const t = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, t);
+  const f = linear ? gl.LINEAR : gl.NEAREST;
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, f);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, f);
+  return t;
+}
+function makeFbo(t, w, h, pixels) {
+  gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels || null);
+  const f = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  return f;
+}
+
+function bindQuad(p) {
+  const loc = gl.getAttribLocation(p, 'a_pos');
+  gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+}
+
+function pass(p, w, h, dst, setup) {
+  gl.useProgram(p);
+  bindQuad(p);
+  setup(p);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, dst);
+  gl.viewport(0, 0, w, h);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+}
+
+function uni1i(p, n, v) { gl.uniform1i(gl.getUniformLocation(p, n), v); }
+function uni1f(p, n, v) { gl.uniform1f(gl.getUniformLocation(p, n), v); }
+function uni2f(p, n, x, y) { gl.uniform2f(gl.getUniformLocation(p, n), x, y); }
+function bindTex(unit, t) {
+  gl.activeTexture(gl.TEXTURE0 + unit);
+  gl.bindTexture(gl.TEXTURE_2D, t);
+}
+
+// ── Sim state ─────────────────────────────────────────────────────────────────
+
+let simW = 0, simH = 0, camW = 0, camH = 0;
+let camTex, edgeTex, edgeFbo, pingTex, pongTex, pingFbo, pongFbo;
+let ping = true; // true → ping is current state
+
+function initSim(vw, vh) {
+  if (camTex) [camTex, edgeTex, pingTex, pongTex].forEach(t => gl.deleteTexture(t));
+
+  simW = window.innerWidth;
+  simH = window.innerHeight;
+  camW = vw; camH = vh;
+
+  // Camera texture (LINEAR for smooth Sobel sampling)
+  camTex = makeTex(true);
+  gl.bindTexture(gl.TEXTURE_2D, camTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
+
+  // Edge buffer
+  edgeTex = makeTex(false);
+  edgeFbo = makeFbo(edgeTex, simW, simH);
+
+  // GoL state buffers — start empty; webcam edges seed the automaton
+  pingTex = makeTex(false);
+  pingFbo = makeFbo(pingTex, simW, simH);
+  pongTex = makeTex(false);
+  pongFbo = makeFbo(pongTex, simW, simH);
+  ping = true;
+}
+
+// ── Webcam ────────────────────────────────────────────────────────────────────
+
+const video = document.createElement('video');
+video.autoplay = true; video.playsInline = true; video.muted = true;
+
+navigator.mediaDevices.getUserMedia({ video: { width:{ideal:1280}, height:{ideal:720} } })
+  .then(stream => {
+    video.srcObject = stream; video.play().catch(() => {});
+    let ready = false;
+    const tryStart = () => {
+      if (ready || !video.videoWidth) return;
+      ready = true;
+      document.getElementById('status').textContent = '';
+      initSim(video.videoWidth, video.videoHeight);
+      requestAnimationFrame(loop);
+    };
+    video.addEventListener('playing',    tryStart, { once: true });
+    video.addEventListener('loadeddata', tryStart, { once: true });
+    setTimeout(tryStart, 1500);
+  })
+  .catch(e => { document.getElementById('status').textContent = 'Camera error: ' + e.message; });
+
+// ── Controls ──────────────────────────────────────────────────────────────────
+
+const opts = { threshold: 0.15, speed: 1, colorMode: 1 };
+
+function linkSlider(id, vid, key) {
+  const el = document.getElementById(id), vl = document.getElementById(vid);
+  el.addEventListener('input', () => { opts[key] = parseFloat(el.value); vl.textContent = el.value; });
+}
+linkSlider('sThresh', 'vThresh', 'threshold');
+linkSlider('sSpeed',  'vSpeed',  'speed');
+
+document.getElementById('sColor').addEventListener('change', e => {
+  opts.colorMode = ['webcam','green','white','fire'].indexOf(e.target.value);
+});
+
+document.getElementById('btnRestart').addEventListener('click', () => {
+  if (!simW) return;
+  // Clear both ping and pong to all-dead
+  [pingFbo, pongFbo].forEach(f => {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+    gl.clearColor(0, 0, 0, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+  });
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+});
+
+document.getElementById('chevron').addEventListener('click', () => {
+  const body = document.getElementById('body'), btn = document.getElementById('chevron');
+  const hide = body.style.display !== 'none';
+  body.style.display = hide ? 'none' : '';
+  btn.classList.toggle('collapsed', hide);
+});
+
+// Reinit if window resizes (keeps GoL matching viewport)
+let resizeTimer;
+window.addEventListener('resize', () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => {
+    if (simW && video.videoWidth) initSim(video.videoWidth, video.videoHeight);
+  }, 200);
+});
+
+// ── Render loop ───────────────────────────────────────────────────────────────
+
+function resizeCanvas() {
+  const w = window.innerWidth, h = window.innerHeight;
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+}
+
+function loop() {
+  requestAnimationFrame(loop);
+  if (!simW || video.readyState < 2) return;
+  resizeCanvas();
+
+  // Upload webcam frame to camTex
+  gl.bindTexture(gl.TEXTURE_2D, camTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
+
+  // 1. Edge detection
+  pass(edgeProg, simW, simH, edgeFbo, p => {
+    bindTex(0, camTex);
+    uni1i(p, 'u_cam', 0);
+    uni2f(p, 'u_simSize', simW, simH);
+    uni2f(p, 'u_camSize', camW, camH);
+    uni1f(p, 'u_threshold', opts.threshold);
+  });
+
+  // 2. Conway steps (ping-pong)
+  for (let i = 0; i < opts.speed; i++) {
+    const srcTex = ping ? pingTex : pongTex;
+    const dstFbo = ping ? pongFbo : pingFbo;
+    pass(conwayProg, simW, simH, dstFbo, p => {
+      bindTex(0, srcTex);  uni1i(p, 'u_state', 0);
+      bindTex(1, edgeTex); uni1i(p, 'u_edge',  1);
+      uni2f(p, 'u_simSize', simW, simH);
+    });
+    ping = !ping;
+  }
+
+  // 3. Display
+  const curTex = ping ? pingTex : pongTex;
+  pass(displayProg, canvas.width, canvas.height, null, p => {
+    bindTex(0, curTex); uni1i(p, 'u_state', 0);
+    bindTex(1, camTex); uni1i(p, 'u_cam',   1);
+    uni2f(p, 'u_simSize', simW, simH);
+    uni2f(p, 'u_camSize', camW, camH);
+    uni1i(p, 'u_colorMode', opts.colorMode);
+  });
+}
+</script>
+</body>
+</html>
