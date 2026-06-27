@@ -72,7 +72,6 @@
         <option value="webcam">Webcam</option>
         <option value="green" selected>Classic green</option>
         <option value="white">White</option>
-        <option value="fire">Fire</option>
       </select>
     </div>
   </div>
@@ -203,18 +202,6 @@ vec2 toCam(vec2 uv) {
   return c;
 }
 
-// Simple fire gradient: dark red -> orange -> yellow -> white
-vec3 fireColor(float t) {
-  t = clamp(t, 0.0, 1.0);
-  vec3 a = vec3(0.1, 0.0, 0.0);
-  vec3 b = vec3(1.0, 0.2, 0.0);
-  vec3 c2 = vec3(1.0, 0.8, 0.1);
-  vec3 d = vec3(1.0, 1.0, 0.9);
-  if (t < 0.33) return mix(a, b, t / 0.33);
-  if (t < 0.66) return mix(b, c2, (t-0.33)/0.33);
-  return mix(c2, d, (t-0.66)/0.34);
-}
-
 void main() {
   float alive = step(0.5, texture2D(u_state, v_uv).r);
   if (alive < 0.5) { gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0); return; }
@@ -233,10 +220,6 @@ void main() {
     color = vec3(0.05, 1.0, 0.35);
   } else if (u_colorMode == 2) {
     color = vec3(1.0);
-  } else {
-    // Fire: base hue on position so cells shimmer
-    float t = fract(v_uv.x * 3.7 + v_uv.y * 2.3);
-    color = fireColor(0.4 + t * 0.6);
   }
 
   gl_FragColor = vec4(color, 1.0);
